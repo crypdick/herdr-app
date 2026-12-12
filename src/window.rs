@@ -354,6 +354,50 @@ struct PendingTerminalChange {
     reply: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
+enum CloseTarget {
+    Space(String),
+    Tab(String),
+    Pane(String),
+}
+
+impl CloseTarget {
+    fn panes<'a>(&self, model: &'a Model) -> Vec<&'a Node> {
+        match self {
+            Self::Space(id) => model.space(id).into_iter().flat_map(|s| &s.tabs).flat_map(|t| t.root.panes()).collect(),
+            Self::Tab(id) => model.tab(id).map(|t| t.root.panes()).unwrap_or_default(),
+            Self::Pane(id) => model.tab_of(id).and_then(|t| t.root.find(id)).into_iter().collect(),
+        }
+    }
+
+    fn remove(self, model: &mut Model) {
+        match self {
+            Self::Space(id) => { model.remove_space(&id); }
+            Self::Tab(id) => { model.remove_tab(&id); }
+            Self::Pane(id) => { model.remove_pane(&id); }
+        }
+    }
+}
+
+struct PendingClose {
+    target: CloseTarget,
+    panes: HashMap<String, Option<String>>,
+}
+
+impl PendingClose {
+    fn finish(self, model: &mut Model) -> bool {
+        let current = self.target.panes(model);
+        // Another screen may have added or replaced a pane while we waited.
+        // Keep those changes; normal reconciliation removes stopped terminals.
+        if current.is_empty() || current.iter().any(|pane| {
+            self.panes.get(&pane.id).map(|address| address.as_deref()) != Some(pane.terminal())
+        }) {
+            return false;
+        }
+        self.target.remove(model);
+        true
+    }
+}
+
 /// The slot of a terminal shown in a pane in place of its own (`<pane>#swap`).
 const SWAP: &str = "#swap";
 
@@ -1052,6 +1096,7 @@ impl AppWindow {
     fn reconnected(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         tracing::info!("reconnected to the core");
         self.core_generation += 1;
+        self.closing_terminals.clear();
         self.documents_watching = false;
         for (machine, slot) in &mut self.documents {
             slot.available = false;
@@ -3366,29 +3411,61 @@ impl AppWindow {
     }
 
     /// An explicit terminal.kill follows sub-agents until it reaches one placed in the window.
-    fn kill_tree(&mut self, address: &str, cx: &mut Context<Self>) {
+    fn kill_tree(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         let doomed = kill_targets(vec![address.to_owned()], &self.model, &self.live, |_| true);
-        self.kill(doomed, cx);
+        self.kill(doomed, None, window, cx);
     }
 
-    fn close_terminals(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
+    fn close_layout(&mut self, target: CloseTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let panes = target.panes(&self.model);
+        let addresses: Vec<_> = panes.iter().filter_map(|pane| pane.terminal().map(str::to_owned)).collect();
+        if addresses.is_empty() {
+            target.remove(&mut self.model);
+            return;
+        }
+        if addresses.iter().any(|addr| self.closing_terminals.get(addr) == Some(&false)) {
+            return self.fail("These terminals are already closing.");
+        }
         let legacy = |address: &str| legacy_terminal_core(address, &self.core.hello, &self.documents);
         let doomed = kill_targets(addresses, &self.model, &self.live, legacy);
-        self.kill(doomed, cx);
+        let panes = panes.into_iter().map(|pane| (pane.id.clone(), pane.terminal().map(str::to_owned))).collect();
+        self.kill(doomed, Some(PendingClose { target, panes }), window, cx);
     }
 
-    fn kill(&mut self, addresses: Vec<String>, cx: &mut Context<Self>) {
+    fn kill(&mut self, addresses: Vec<String>, close: Option<PendingClose>, window: &mut Window, cx: &mut Context<Self>) {
         self.closing_terminals.extend(addresses.iter().cloned().map(|a| (a, false)));
         // Off the UI thread: a kill waits for the program to go, and for slow machines.
         let core = self.core.clone();
-        cx.spawn(async move |this, cx| {
+        let generation = self.core_generation;
+        if close.is_some() {
+            let pending = addresses.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if generation == this.core_generation && pending.iter().any(|addr| this.closing_terminals.get(addr) == Some(&false)) {
+                        this.layout_notice("Closing…", "Waiting for the terminals to stop.", window, cx);
+                    }
+                });
+            }).detach();
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let mut failures = Vec::new();
             for address in addresses {
                 let core = core.clone();
                 let addr = address.clone();
                 let result = cx.background_executor().spawn(async move {
-                    core.call("terminal.kill", json!({ "terminal": addr }))
+                    match core.call("terminal.kill", json!({ "terminal": addr })) {
+                        Ok(record) if record["state"] == "finished" => Ok(()),
+                        Ok(_) => Err("terminal is still running".to_owned()),
+                        Err(e) if crate::hc::error_kind(&e) == Some("not_found") => Ok(()),
+                        Err(e) => Err(format!("{e:#}")),
+                    }
                 }).await;
-                let _ = this.update(cx, |this, _| {
+                if let Err(error) = &result {
+                    failures.push(format!("{address}: {error}"));
+                }
+                let _ = this.update_in(cx, |this, _, _| {
+                    if generation != this.core_generation { return; }
                     if result.is_ok() && this.live.contains_key(&address) {
                         // The live snapshot may still predate the kill's reply.
                         this.closing_terminals.insert(address, true);
@@ -3397,6 +3474,19 @@ impl AppWindow {
                     }
                 });
             }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if generation != this.core_generation || this.draining { return; }
+                if !failures.is_empty() {
+                    let error = failures.join("\n");
+                    tracing::warn!("terminal stop failed: {error}");
+                    this.layout_notice("Could not stop terminals", &error, window, cx);
+                } else if close.is_some_and(|close| close.finish(&mut this.model)) {
+                    // A different window would re-adopt a live terminal if it saw
+                    // the shared layout remove its pane before the kill completed.
+                    this.sync(window, cx);
+                    this.flush_documents(false, window, cx);
+                }
+            });
         }).detach();
     }
 
@@ -3668,8 +3758,7 @@ impl AppWindow {
                     self.confirm("Close space?", &detail, "space.close", json!({ "id": id, "confirmed": true }), window, cx);
                     return;
                 }
-                let addrs = self.model.remove_space(&id);
-                self.close_terminals(addrs, cx);
+                self.close_layout(CloseTarget::Space(id), window, cx);
             }
             "space.rename" => {
                 let Some(id) = Self::owned(a, "id").or_else(|| self.model.active.clone()) else { return self.fail("no space to rename") };
@@ -3715,8 +3804,7 @@ impl AppWindow {
                     args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
                     return self.dispatch("space.close", &args, person, window, cx);
                 }
-                let (addrs, _) = self.model.remove_tab(&id);
-                self.close_terminals(addrs, cx);
+                self.close_layout(CloseTarget::Tab(id), window, cx);
             }
             "tab.rename" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to rename") };
@@ -3791,9 +3879,7 @@ impl AppWindow {
                     let id = c.id.clone();
                     return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
                 }
-                let addr = self.model.address_of(&pane);
-                self.model.remove_pane(&pane);
-                self.close_terminals(addr.into_iter().collect(), cx);
+                self.close_layout(CloseTarget::Pane(pane), window, cx);
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
@@ -3908,7 +3994,7 @@ impl AppWindow {
                 if !self.live.contains_key(t) {
                     return self.fail(format!("no running terminal {t:?}"));
                 }
-                self.kill_tree(t, cx);
+                self.kill_tree(t, window, cx);
             }
             "terminal.peek" => {
                 let t = Self::arg(a, "terminal").unwrap_or_default();
@@ -6670,6 +6756,28 @@ mod tests {
         };
         assert_eq!(close("hc 0.1.12"), ["new/t1", "old/t1", "old/t2", "old/t3", "t1", "t2"]);
         assert_eq!(close("hc 0.1.13"), ["new/t1", "old/t1", "old/t2", "old/t3", "t1"]);
+    }
+
+    #[test]
+    fn finishing_a_close_preserves_panes_added_by_another_window() {
+        use super::{Axis, CloseTarget, Model, PendingClose, Tab};
+        use crate::model::pane;
+
+        let model = || {
+            let mut model = Model::default();
+            model.add_space("s", "", "", Tab::new("tab", "", "first", "t1"));
+            model
+        };
+        let close = || PendingClose {
+            target: CloseTarget::Tab("tab".into()),
+            panes: [("first".into(), Some("t1".into()))].into(),
+        };
+
+        assert!(close().finish(&mut model()));
+        let mut model = model();
+        model.tab_mut("tab").unwrap().root.split("first", Axis::Row, pane("new", "t2"), "split".into());
+        assert!(!close().finish(&mut model));
+        assert_eq!(model.address_of("new").as_deref(), Some("t2"));
     }
 
     #[test]
